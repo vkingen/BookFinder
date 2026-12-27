@@ -28,7 +28,18 @@ class MainActivity : ComponentActivity() {
                     ScannerScreen(app.scan, books, benchmark, onClose = { scanning = false })
                 } else {
                     val ready by app.index.ready.collectAsStateWithLifecycle()
-                    HomeScreen(books, benchmark, ready, app::setBenchmark, onScan = { scanning = true }, onRemove = { gone ->
+                    val photos by app.store.photos.collectAsStateWithLifecycle()
+                    HomeScreen(books, photos, benchmark, ready, app::setBenchmark, onScan = { scanning = true }, onCorrect = { b, r ->
+                        app.store.correct(b.id, r)
+                        PriceService.start(this)
+                    }, onName = { p, r ->
+                        app.store.add(r, true)
+                        app.store.removePhoto(p)
+                        PriceService.start(this)
+                    }, onRetry = { p ->
+                        app.store.setPhoto(p.id, Photo.State.WAITING)
+                        PriceService.start(this)
+                    }, onDelete = app.store::removePhoto, onRemove = { gone ->
                         gone.forEach { Notices.remove(this, it) }
                         app.store.remove(gone.map { it.id })
                     })
@@ -39,6 +50,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (app.store.pending() > 0) PriceService.start(this) // pick up where it stopped
+        if (app.store.pending() > 0 || app.store.waitingPhotos() > 0) PriceService.start(this) // pick up where it stopped
     }
 }

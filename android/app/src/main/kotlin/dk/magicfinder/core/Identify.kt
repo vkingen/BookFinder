@@ -55,7 +55,7 @@ class Spelling(lists: String) {
     }
 }
 
-data class Found(val record: Record, val sure: Boolean, val lines: Set<Int>, val titleLines: Set<Int>)
+data class Found(val record: Record, val sure: Boolean, val lines: Set<Int>, val titleLines: Set<Int>, val score: Double)
 
 /** Works out which books the lines of text belong to. A catalogue record only counts when its title is
  * really there, and its author too (or the title is distinctive enough to belong to one author only). */
@@ -68,10 +68,18 @@ class Identifier(private val catalogue: Catalogue, private val spelling: Spellin
     )
 
     private class Hit(val record: Record, val sure: Boolean, val titleLines: Set<Int>, val lines: Set<Int>, val score: Double)
-    private class Job(val query: String, val scope: Set<Int>)
+    private class Job(val query: String, val scope: Set<Int>, val limit: Int = 25)
 
-    /** [skip]: lines already explained by a known book. They are not looked up again. */
-    fun identify(lines: List<Line>, skip: Set<Int> = emptySet()): Result {
+    /**
+     * [skip]: lines already explained by a known book. They are not looked up again.
+     * [only]: lines to look up now. The others still count as text beside them.
+     * [known]: books scanned earlier, recognised without asking anyone.
+     * [onFound]: called with sure finds as soon as they are known, before the slower lookups.
+     */
+    fun identify(
+        lines: List<Line>, skip: Set<Int> = emptySet(), only: Set<Int> = lines.indices.toSet(),
+        known: List<Record> = emptyList(), onFound: (List<Found>) -> Unit = {},
+    ): Result {
         val rowList = rows(lines)
         val rowOf = HashMap<Int, List<Int>>().apply { rowList.forEach { r -> r.forEach { put(it, r) } } }
         val near = lines.indices.map { i -> lines.indices.filter { it != i && stacked(lines[i], lines[it]) } }
@@ -113,112 +121,141 @@ class Identifier(private val catalogue: Catalogue, private val spelling: Spellin
         }
 
         var healthy = true
-        fun run(jobs: List<Job>, source: (String) -> List<Record>): List<Hit> {
-            // Later duplicates keep the first position but the last scope
+        fun weigh(records: List<Record>, scope: Set<Int>): List<Hit> {
+            val idx = scope.sorted()
+            val have = textOf(idx.map { "${lines[it].text} ${lines[it].alt}" })
+            val judged = records.mapNotNull { r -> judge(r, have)?.let { r to it } }
+            var good = judged.filter { it.second.author }
+            if (good.isEmpty()) {
+                // Without a visible author the title must be distinctive and have only one author
+                good = judged.filter { (_, v) -> !v.titleLines.all { idx[it] in small } && v.cover > 0.95 && (v.chars >= 12 || v.chars >= 8 && v.extra >= 10) }
+                val best = good.maxOfOrNull { it.second.chars } ?: 0
+                good = good.filter { it.second.chars == best && it.first.people.isNotEmpty() }
+                if (good.map { slugify(it.first.people[0]).substringBefore('-') }.toSet().size != 1) return emptyList()
+            }
+            return good.map { (r, v) ->
+                val title = v.titleLines.map { idx[it] }.toSet()
+                val used = v.lines.map { idx[it] }.toSet()
+                val score = v.fit * v.cover + (if (v.author) 8 else 0) + v.extra / 4.0 - 10 * apart(title, used - title)
+                Hit(r, v.author, title, used, score)
+            }
+        }
+
+        fun run(jobs: List<Job>, source: (Job) -> List<Record> = { catalogue.search(it.query, it.limit) }): List<Hit> {
+            // Duplicates keep the first position but the last scope
             val unique = LinkedHashMap<String, Job>().apply { jobs.forEach { put(it.query, it) } }.values.toList()
-            val answers = pool.invokeAll(unique.map { Callable { runCatching { source(it.query) } } }).map { it.get() }
+            val answers = pool.invokeAll(unique.map { Callable { runCatching { source(it) } } }).map { it.get() }
             if (answers.any { it.isFailure }) healthy = false
-            return unique.zip(answers).flatMap { (job, answer) ->
-                val idx = job.scope.sorted()
-                val texts = idx.map { "${lines[it].text} ${lines[it].alt}" }
-                val judged = answer.getOrDefault(emptyList()).mapNotNull { r -> judge(r, texts)?.let { r to it } }
-                var good = judged.filter { it.second.author }
-                if (good.isEmpty()) {
-                    // Without a visible author the title must be distinctive and have only one author
-                    good = judged.filter { (_, v) -> !v.titleLines.all { idx[it] in small } && v.cover > 0.95 && (v.chars >= 12 || v.chars >= 8 && v.extra >= 10) }
-                    val best = good.maxOfOrNull { it.second.chars } ?: 0
-                    good = good.filter { it.second.chars == best && it.first.people.isNotEmpty() }
-                    if (good.map { slugify(it.first.people[0]).substringBefore('-') }.toSet().size != 1) return@flatMap emptyList()
-                }
-                good.map { (r, v) ->
-                    val title = v.titleLines.map { idx[it] }.toSet()
-                    val used = v.lines.map { idx[it] }.toSet()
-                    val score = v.fit * v.cover + (if (v.author) 8 else 0) + v.extra / 4.0 - 10 * apart(title, used - title)
-                    Hit(r, v.author, title, used, score)
-                }
-            }
+            return unique.zip(answers).flatMap { (job, answer) -> weigh(answer.getOrDefault(emptyList()), job.scope) }
         }
 
-        val library: (String) -> List<Record> = { catalogue.search(it) }
-        val readings = lines.indices.flatMap { i -> listOf(lines[i].text, lines[i].alt).distinct().filter { it.isNotEmpty() }.map { i to it } }
-            .filter { it.first !in skip }
-
-        val first = mutableListOf<Job>()
-        for ((i, text) in readings) {
-            val w = content(text)
-            if (w.isEmpty() || isNoise(text)) continue
-            if (w.size >= 2) first += Job(any(w), around[i]) else if (w[0].length >= 10) first += Job(title(w), around[i])
-            if (w.size >= 2 && w.sumOf { it.length } >= 10) first += Job(title(w), around[i])
-            if (w.size <= 2) { // too common on its own, so ask for it together with each nearby name
-                val large = if (lines[i].vertical) emptyList() else big[i].take(4)
-                val close = (around[i] - i).filter { !noise[it] }.sorted().sortedBy { distance(lines[it].centre, lines[i].centre) }
-                val prominent = large.filter { it in close }
-                // Same row first, then take turns between the biggest and the closest lines
-                val turns = (0 until max(prominent.size, close.size)).flatMap { listOfNotNull(prominent.getOrNull(it), close.getOrNull(it)) }
-                val others = (close.filter { it in rowOf.getValue(i) } + turns).distinct()
-                    .flatMap { contents[it].takeLast(2) }.filter { x -> !x.all(Char::isDigit) && x !in w }
-                others.distinct().take(8).forEach { first += Job(titleAuthor(w, it), around[i]) }
-            }
-        }
-        var found = run(first, library)
-        fun known() = settle(found).filter { it.sure }.flatMap { it.lines }.toSet() + skip
-
-        // Second try for lines still unexplained: two or three stacked lines, and tolerance for a misread word
-        val second = mutableListOf<Job>()
-        var done = known()
-        for (i in lines.indices) {
-            if (i in done || noise[i]) continue
-            val w = contents[i]
-            if (w.size >= 3) for (skipped in pick(w, 3)) second += Job(any(w.filter { it != skipped }, 3), around[i])
-            val groups = near[i].map { setOf(i, it) } + near[i].flatMap { j -> near[j].filter { it != i }.map { setOf(i, j, it) } }
-            for (g in groups) {
-                val gw = g.sorted().flatMap { contents[it] }
-                if (gw.size in 2..8 && g.none { it in done }) second += Job(title(gw), around[i])
-            }
-        }
-        found = found + run(second, library)
-
-        // Open Library covers foreign books that the Danish catalogue lacks
-        val third = mutableListOf<Job>()
-        done = known()
-        for ((i, text) in readings) {
-            val w = content(text)
-            if (i in done || w.isEmpty() || isNoise(text)) continue
-            val row = rowOf.getValue(i).flatMap { contents[it] }
-            if (w.size >= 2) third += Job(w.take(7).joinToString(" "), around[i])
-            if (row.size in 2..8) third += Job(row.joinToString(" "), around[i])
-        }
-        found = found + run(third.take(24), catalogue::openLibrary)
+        var found = emptyList<Hit>()
+        fun publish(b: Hit) = Found(b.record, b.sure, b.lines, b.titleLines, b.score)
 
         // "Stephen Hawking" on a spine is usually its author, not a book about Hawking
-        val names = found.filter { it.sure }.flatMap { it.record.people }.flatMap(::words).map(::slugify).toSet()
-        found = found.filterNot { b -> words(b.record.title).all { slugify(it) in names } }
-        return Result(settle(found).map { Found(it.record, it.sure, it.lines, it.titleLines) }, healthy)
+        fun books(): List<Hit> {
+            val names = found.filter { it.sure }.flatMap { it.record.people }.flatMap(::words).map(::slugify).toSet()
+            return settle(found.filterNot { b -> words(b.record.title).all { slugify(it) in names } })
+        }
+        fun explained() = books().filter { it.sure }.flatMap { it.lines }.toSet() + skip
+
+        // Books scanned before need no lookup
+        val all = textOf(lines.map { it.text }).map { it.first }.distinct()
+        val maybe = known.filter { r -> words(r.title).map(::slugify).maxByOrNull { it.length }?.let { w -> all.any { alike(w, it) } } == true }
+        if (maybe.isNotEmpty()) {
+            found = lines.indices.filter { it !in skip }.flatMap { weigh(maybe, around[it]) }.filter { it.sure }
+            books().takeIf { it.isNotEmpty() }?.let { b -> onFound(b.map(::publish)) }
+        }
+
+        /** Names printed near line i: same row first, then in turns the biggest and the closest text. */
+        fun namesBeside(i: Int, not: List<String>): List<String> {
+            val large = if (lines[i].vertical) emptyList() else big[i].take(4)
+            val close = (around[i] - i).filter { !noise[it] }.sorted().sortedBy { distance(lines[it].centre, lines[i].centre) }
+            val prominent = large.filter { it in close }
+            val turns = (0 until max(prominent.size, close.size)).flatMap { listOfNotNull(prominent.getOrNull(it), close.getOrNull(it)) }
+            return (close.filter { it in rowOf.getValue(i) } + turns).distinct()
+                .flatMap { contents[it].takeLast(2) }.filter { x -> !x.all(Char::isDigit) && x !in not }.distinct().take(10)
+        }
+
+        fun lookUp(i: Int): List<Job> = listOf(lines[i].text, lines[i].alt).distinct().filter { it.isNotEmpty() && !isNoise(it) }.flatMap { text ->
+            val w = content(text)
+            if (w.isEmpty()) return@flatMap emptyList()
+            val names = namesBeside(i, w)
+            listOfNotNull(
+                // The line is the title and a name nearby is the author
+                if (w.size <= 3 && names.isNotEmpty()) Job(titleAuthor(w, names), around[i]) else null,
+                // Title and author on the same line
+                if (w.size == 2) Job(either(w[0], w[1]), around[i], 15) else null,
+                if (w.size >= 3) Job(any(w), around[i], 15) else null,
+                // The line is a distinctive title
+                if (w.sumOf { it.length } >= 10) Job(title(w), around[i]) else null,
+            )
+        }
+
+        // First the text most likely to be a title or author, then small print
+        var left = only - explained()
+        found = found + run(left.filter { it !in small }.flatMap(::lookUp))
+        books().filter { it.sure }.takeIf { it.isNotEmpty() }?.let { b -> onFound(b.map(::publish)) }
+
+        // Second try for lines still unexplained: two or three stacked lines, and tolerance for a misread word
+        left = only - explained()
+        val done = explained()
+        found = found + run(left.filter { it in small }.flatMap(::lookUp) + left.filter { !noise[it] }.flatMap { i ->
+            val w = contents[i]
+            val groups = near[i].map { setOf(i, it) } + near[i].flatMap { j -> near[j].filter { it != i }.map { setOf(i, j, it) } }
+            val stacks = groups.distinct().filter { g -> g.none { it in done } }.map { g -> g.sorted().flatMap { contents[it] } }.filter { it.size in 2..8 }
+            listOfNotNull(
+                // Everything by this author: finds the book even when its title is badly misread
+                listOf(w, content(lines[i].alt)).firstOrNull { it.size in 2..3 }?.let { name -> Job(query(pick(name, 2).map { listOf("alma.creator=\"$it\"") } + listOf(BOOK)), around[i], 50) },
+                if (w.size >= 3) Job(oneOf(pick(w, 3).map { skipped -> any(w.filter { it != skipped }, 3, 1) }), around[i], 15) else null,
+            ) + stacks.map { title(it, 2) }.distinct().chunked(6).map { Job(oneOf(it), around[i], 40) }
+        })
+        books().filter { it.sure }.takeIf { it.isNotEmpty() }?.let { b -> onFound(b.map(::publish)) }
+
+        // Open Library covers foreign books that the Danish catalogue lacks. It is slower, so only prominent text
+        left = only - explained() - small
+        found = found + run(
+            left.sortedByDescending { lines[it].height }.filter { contents[it].isNotEmpty() && !noise[it] }.flatMap { i ->
+                val row = rowOf.getValue(i).flatMap { contents[it] }
+                listOf(content(lines[i].alt), contents[i], row).filter { it.size in 2..8 }.distinct().map { Job(it.joinToString(" "), around[i]) }
+            }.distinctBy { it.query }.take(12),
+        ) { catalogue.openLibrary(it.query) }
+        return Result(books().map(::publish), healthy)
     }
 
     // ---- queries. The catalogue mishandles brackets, so each combination is spelled out.
 
-    private fun query(groups: List<List<String>>): String {
+    private fun query(groups: List<List<String>>, most: Int = 4): String {
         var combos = listOf(0 to emptyList<String>())
         for (g in groups) combos = combos.flatMap { (n, terms) -> g.mapIndexed { k, t -> n + k to terms + t } }
-        return combos.sortedBy { it.first }.take(6).joinToString(" or ") { it.second.joinToString(" and ") }
+        return oneOf(combos.sortedBy { it.first }.take(most).map { it.second.joinToString(" and ") })
     }
+
+    private fun oneOf(queries: List<String>) = queries.distinct().joinToString(" or ")
 
     private fun field(name: String, ws: List<String>) = ws.map { w -> spelling.of(w).map { "alma.$name=\"$it\"" } }
 
     /** The longest words are the most telling and the fewest are needed: each may be misread. */
     private fun pick(ws: List<String>, n: Int) = ws.distinct().sortedByDescending { it.length }.take(n)
-    private fun title(ws: List<String>) = query(field("title", pick(ws, 3)) + listOf(BOOK))
-    private fun titleAuthor(ws: List<String>, name: String) = query(field("title", pick(ws, 3)) + listOf(listOf("alma.creator=\"$name\""), BOOK))
-    private fun any(ws: List<String>, n: Int = 4) = query(field("all_for_ui", pick(ws, n)) + listOf(BOOK))
+    private fun title(ws: List<String>, most: Int = 4) = query(field("title", pick(ws, 3)) + listOf(BOOK), most)
+
+    /** Many possible authors in one question: it takes the catalogue no longer than asking about one. */
+    private fun titleAuthor(ws: List<String>, names: List<String>) =
+        query(field("title", pick(ws, 3)) + listOf(names.map { "alma.creator=\"$it\"" }, BOOK), 16)
+
+    private fun either(a: String, b: String) = oneOf(listOf(titleAuthor(listOf(a), listOf(b)), titleAuthor(listOf(b), listOf(a))))
+    private fun any(ws: List<String>, n: Int = 4, most: Int = 4) = query(field("all_for_ui", pick(ws, n)) + listOf(BOOK), most)
 
     // ---- how well does a record explain the text?
 
     private fun alike(a: String, b: String) = if (a.length < 4 || b.length < 4) a == b else
         ratio(a, b) >= (if (min(a.length, b.length) > 5) 80 else if (a[0] == b[0]) 75 else 88)
 
-    private fun judge(rec: Record, lines: List<String>): Verdict? {
-        val have = lines.flatMapIndexed { n, t -> words(t).map { slugify(it).replace("-", "") to n } }.filter { it.first.isNotEmpty() }
+    /** Every word and the line it is on. */
+    private fun textOf(lines: List<String>) =
+        lines.flatMapIndexed { n, t -> words(t).map { slugify(it).replace("-", "") to n } }.filter { it.first.isNotEmpty() }
+
+    private fun judge(rec: Record, have: List<Pair<String, Int>>): Verdict? {
         val authorHits = HashSet<Int>()
         var seenAuthor = false
         for (person in rec.people) {
@@ -275,6 +312,6 @@ class Identifier(private val catalogue: Catalogue, private val spelling: Spellin
     private companion object {
         val BOOK = listOf("alma.mms_material_type=\"BK\"")
         val MAIN_TITLE = Regex("\\s[:=–-]\\s|[.:;]\\s|\\s*[\\[(/]")
-        val pool = Executors.newFixedThreadPool(4) { Thread(it).apply { isDaemon = true } }
+        val pool = Executors.newFixedThreadPool(10) { Thread(it).apply { isDaemon = true } }
     }
 }

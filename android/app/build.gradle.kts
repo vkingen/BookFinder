@@ -13,12 +13,17 @@ android {
         applicationId = "dk.magicfinder"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 3
+        versionName = "0.3"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
+        debug {
+            // A separate app, so tests on the phone never touch the real app or its book list
+            applicationIdSuffix = ".probe"
+        }
         release {
             // Personal use, installed by hand: this PC's debug key is enough. Keep using it, or updates will not install.
             signingConfig = signingConfigs.getByName("debug")
@@ -51,6 +56,8 @@ dependencies {
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("androidx.test.ext:junit:1.3.0")

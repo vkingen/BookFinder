@@ -16,7 +16,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dk.magicfinder.core.Bogbasen
 import dk.magicfinder.core.HttpError
+import dk.magicfinder.core.Kind
 import dk.magicfinder.core.authorSeen
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,7 +38,7 @@ object Notices {
 
     fun createChannels(c: Context) = manager(c).createNotificationChannels(
         listOf(
-            NotificationChannel(WORTH, "Books worth taking", NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel(WORTH, "Worth taking", NotificationManager.IMPORTANCE_HIGH),
             NotificationChannel(WORK, "Price checking", NotificationManager.IMPORTANCE_LOW),
         ),
     )
@@ -44,7 +46,7 @@ object Notices {
     private fun open(c: Context) = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
 
     fun progress(c: Context, text: String): Notification = NotificationCompat.Builder(c, WORK)
-        .setSmallIcon(R.drawable.ic_book).setContentTitle("Checking book prices").setContentText(text)
+        .setSmallIcon(R.drawable.ic_book).setContentTitle("Checking your finds").setContentText(text)
         .setContentIntent(open(c)).setOngoing(true).setSilent(true).build()
 
     fun showProgress(c: Context, text: String) = manager(c).notify(WORK_ID, progress(c, text))
@@ -74,7 +76,7 @@ class Pricer(
     @Throws(IOException::class)
     fun step(): Boolean {
         val book = store.nextPending() ?: return false
-        val next = if (book.people.isEmpty() || book.listings.size >= ENOUGH) null else candidates(book.title).firstOrNull { it.first !in book.checked }
+        val next = if (book.kind != Kind.BOOK || book.people.isEmpty() || book.listings.size >= ENOUGH) null else candidates(book.title).firstOrNull { it.first !in book.checked }
         if (next == null) {
             store.setDone(book.id)
             return true
@@ -104,7 +106,7 @@ class Pricer(
     }
 }
 
-/** Looks up prices while the app is in the background, and stops when every book is done. */
+/** Reads photos and looks up prices while the app is in the background, and stops when every book is done. */
 class PriceService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var work: Job? = null
@@ -127,15 +129,13 @@ class PriceService : Service() {
             { app.benchmark.value }, { Notices.worth(app, it) }, { Notices.remove(app, it) },
         )
         do {
-            while (scope.isActive) {
-                val left = app.store.pending()
-                if (left > 0) Notices.showProgress(app, if (left == 1) "1 book left" else "$left books left")
-                try {
-                    if (!pricer.step()) break
-                } catch (e: IOException) {
-                    Log.w("MagicFinder", "price lookup failed", e)
-                    Notices.showProgress(app, "Waiting for a connection. $left left")
-                    delay(20_000)
+            coroutineScope { // photos do not wait for prices, which come one every 10 seconds
+                val pricing = launch { price(app, pricer) }
+                launch {
+                    do {
+                        app.photos.run { Notices.showProgress(app, if (it == 1) "1 photo left" else "$it photos left") }
+                        delay(300)
+                    } while (pricing.isActive) // photos taken meanwhile
                 }
             }
             try {
@@ -143,7 +143,22 @@ class PriceService : Service() {
             } catch (e: IOException) {
                 Log.w("MagicFinder", "book list not updated", e) // the old list still works
             }
-        } while (scope.isActive && !stopSelfResult(lastStart)) // a new book arrived meanwhile
+        } while (scope.isActive && !stopSelfResult(lastStart)) // something new arrived meanwhile
+    }
+
+    private suspend fun price(app: App, pricer: Pricer) {
+        while (scope.isActive) {
+            val left = app.store.pending()
+            if (left == 0 && app.store.waitingPhotos() > 0) { delay(500); continue } // photos may bring more
+            if (left > 0) Notices.showProgress(app, if (left == 1) "1 price left" else "$left prices left")
+            try {
+                if (!pricer.step()) break
+            } catch (e: IOException) {
+                Log.w("MagicFinder", "price lookup failed", e)
+                Notices.showProgress(app, "Waiting for a connection. $left left")
+                delay(20_000)
+            }
+        }
     }
 
     /** Weekly, and only on Wi-Fi: the list is a large download. */
@@ -154,7 +169,7 @@ class PriceService : Service() {
         val files = Bogbasen.sitemaps(Bogbasen.get("/sitemap.xml"))
         val rows = LinkedHashMap<Long, String>()
         files.forEachIndexed { n, name ->
-            if (app.store.pending() > 0) return // scanned books go first, the list can wait
+            if (app.store.pending() > 0 || app.store.waitingPhotos() > 0) return // scanned books go first, the list can wait
             Notices.showProgress(app, "Updating the book list, part ${n + 1} of ${files.size}")
             rows.putAll(Bogbasen.parseSitemap(Bogbasen.get(name)))
         }

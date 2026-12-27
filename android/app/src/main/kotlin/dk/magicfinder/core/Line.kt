@@ -82,3 +82,20 @@ fun isbns(texts: List<String>): List<String> = texts.flatMap { raw ->
         raw.replace(ISBN_LABEL, " ").replace('O', '0').replace('o', '0').replace('l', '1').replace('I', '1')
     ISBN_DIGITS.findAll(text).map { it.value.uppercase().filter { c -> c.isDigit() || c == 'X' } }.toList()
 }.filter(::isbnOk).distinct()
+
+/** Product barcodes that are not ISBNs: films, music, games. */
+fun products(barcodes: List<String>) = barcodes.map { if (it.length == 12) "0$it" else it }
+    .filter { b -> b.length == 13 && b.all(Char::isDigit) && !b.startsWith("978") && !b.startsWith("979") && !b.startsWith("2") &&
+        b.mapIndexed { i, c -> (c - '0') * (if (i % 2 == 1) 3 else 1) }.sum() % 10 == 0 }.distinct()
+
+private val MARKS = listOf(
+    Kind.GAME to Regex("\\b(ps[1-5]|playstation|xbox|nintendo|wii|gamecube|pegi|game ?boy|sega|pc[ -](cd|dvd)(-?rom)?)\\b", RegexOption.IGNORE_CASE),
+    Kind.FILM to Regex("\\b(dvd|blu-?ray|vhs|dolby digital|danske undertekster|widescreen)\\b", RegexOption.IGNORE_CASE),
+    Kind.MUSIC to Regex("\\b(compact ?disc|digital audio|stereo|cd)\\b", RegexOption.IGNORE_CASE),
+)
+
+/** Guess from words printed on the case, such as "DVD" or "PEGI". Null when nothing tells. */
+fun kindFrom(lines: List<Line>): Kind? = MARKS.firstOrNull { (_, mark) -> lines.any { mark.containsMatchIn(it.text) } }?.first
+
+/** The biggest text on a case that is not itself such a word. */
+fun biggestText(lines: List<Line>): String? = lines.filter { l -> content(l.text).isNotEmpty() && MARKS.none { it.second.containsMatchIn(l.text) } }.maxByOrNull { it.height }?.text

@@ -21,9 +21,15 @@ class App : Application() {
         Identifier(catalogue, Spelling(GZIPInputStream(assets.open("words.gzip")).bufferedReader().use { it.readText() }))
     }
     val scan by lazy { ScanSession(this) }
+    val photos by lazy { PhotoReader(this) }
 
     private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
     val benchmark by lazy { MutableStateFlow(prefs.getInt("benchmark", 100)) }
+
+    /** Photos or live camera, whichever was used last. */
+    var live: Boolean
+        get() = prefs.getBoolean("live", false)
+        set(on) = prefs.edit().putBoolean("live", on).apply()
 
     fun setBenchmark(kr: Int) {
         benchmark.value = kr

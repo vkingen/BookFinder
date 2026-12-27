@@ -41,16 +41,18 @@ Bogbasen's `robots.txt` asks for 10 seconds between requests, so a full shelf ta
 `android/` is a standalone app: it does not need this PC or its server, only an internet connection.
 
 - Install: copy `android/MagicFinder.apk` to the phone and open it. Android asks to allow installs from that app.
-- Point the scanner at spines, covers or a barcode. White boxes are text read, yellow is being looked up, green is an identified book.
+- **Photos** (the default): photograph shelves, covers or barcodes and go on. They are read in the background, also without the scanner open. Without a connection they wait.
+- **Live**: point the scanner at spines, covers or a barcode. White boxes are text read, yellow is being looked up, green is an identified book. A book scanned before is recognised without a lookup and keeps its one entry.
 - Prices are checked in the background, 10 seconds apart, with a notification for each book at or above your limit. On Xiaomi/Redmi, set the app's battery saver to "No restrictions", or the phone may stop it.
-- Text and barcodes are read on the phone by Google's ML Kit. Pictures are not saved or sent. ML Kit reports usage statistics to Google. The words read go to the two catalogues.
+- Text and barcodes are read on the phone by Google's ML Kit. Pictures are never sent. A photo is deleted once something is found on it; the rest stay under Unsorted until you name or delete them. ML Kit reports usage statistics to Google. The words and barcodes read go to the two catalogues, and barcodes the library lacks go to upcitemdb.com (free, 100 a day).
+- Films, music and games are sorted by themselves, most reliably from the barcode. Only books have a price source.
 - Bogbasen's list is inside the app and refreshes weekly on Wi-Fi.
 
 Build (needs a full JDK 17+, an Android SDK with platform 37.0 in `android/local.properties`):
 
     sh tools/gradle.sh testDebugUnitTest assembleRelease
 
-`LIVE=1` adds a test against the real websites. `tools/make_android_assets.py data/user/*.jpg` renews the app's data and the test that compares it with the PC version. The Danish word list comes from wordfreq (CC BY-SA 4.0). Rules for identifying books exist in both `identify.py` and `Identify.kt`; change both.
+`LIVE=1` adds tests against the real websites. `PhoneTest` plays photos to the scanner on a connected phone, in a separate app (`dk.magicfinder.probe`); do not use `connectedAndroidTest`. `tools/make_android_assets.py data/user/*.jpg` renews the app's data and the test that compares it with the PC version. The Danish word list comes from wordfreq (CC BY-SA 4.0). The app asks the catalogues fewer, combined questions than the PC version (`Identify.kt`, `identify.py`). `RECORD=1` renews the recorded catalogue answers its photo test uses.
 
 ## Test
 

@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -17,9 +15,11 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.AspectRatio
+import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -41,6 +42,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -52,6 +54,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dk.magicfinder.Book
 import dk.magicfinder.FrameReader
 import dk.magicfinder.Mark
+import dk.magicfinder.Photo
+import dk.magicfinder.PriceService
+import dk.magicfinder.app
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import java.io.File
 import dk.magicfinder.ScanSession
 import dk.magicfinder.ScanView
 import dk.magicfinder.Section
@@ -59,6 +67,7 @@ import java.util.concurrent.Executors
 
 private fun Context.may(permission: String) = ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
+@OptIn(ExperimentalGetImage::class) // the camera's own picture, without a slow conversion
 @Composable
 fun ScannerScreen(session: ScanSession, books: List<Book>, benchmark: Int, onClose: () -> Unit) {
     val context = LocalContext.current
@@ -73,7 +82,7 @@ fun ScannerScreen(session: ScanSession, books: List<Book>, benchmark: Int, onClo
     if (!allowed) {
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding().padding(24.dp), Arrangement.spacedBy(16.dp, Alignment.CenterVertically)) {
             Text("The scanner needs the camera", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onBackground)
-            Text("Pictures are read on the phone and are not saved or sent.", color = MaterialTheme.colorScheme.onBackground)
+            Text("Pictures are read on the phone and never sent. Photos are deleted once their items are found.", color = MaterialTheme.colorScheme.onBackground)
             Button({
                 context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
             }) { Text("Open app settings") }
@@ -89,20 +98,26 @@ fun ScannerScreen(session: ScanSession, books: List<Book>, benchmark: Int, onClo
     }
     val owner = LocalLifecycleOwner.current
     var light by remember { mutableStateOf(false) }
+    val app = context.app
+    var live by rememberSaveable { mutableStateOf(app.live) }
+    var taking by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    val since = rememberSaveable { System.currentTimeMillis() }
+    val photos by app.store.photos.collectAsStateWithLifecycle()
     val controller = remember { LifecycleCameraController(context) }
     DisposableEffect(owner) {
         val thread = Executors.newSingleThreadExecutor()
         val reader = FrameReader()
+        controller.imageCaptureResolutionSelector = ResolutionSelector.Builder() // small print needs detail
+            .setResolutionStrategy(ResolutionStrategy(Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)).build()
         val shape = ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
         controller.cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-        controller.setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
         controller.previewResolutionSelector = shape.build()
         controller.imageAnalysisResolutionSelector = shape // small print needs detail
             .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
-        controller.imageAnalysisOutputImageFormat = ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888
         controller.setImageAnalysisAnalyzer(thread) { image ->
             try {
-                session.onFrame(reader.read(image.use { it.upright() }))
+                image.use { session.onFrame(reader.read(it.image!!, it.imageInfo.rotationDegrees)) }
             } catch (e: Exception) {
                 Log.e("MagicFinder", "could not read a picture", e)
             }
@@ -114,21 +129,44 @@ fun ScannerScreen(session: ScanSession, books: List<Book>, benchmark: Int, onClo
             thread.shutdown()
         }
     }
+    LaunchedEffect(live) {
+        controller.setEnabledUseCases(if (live) CameraController.IMAGE_ANALYSIS else CameraController.IMAGE_CAPTURE)
+        session.begin()
+    }
+    fun take() {
+        taking = true
+        failed = false
+        val file = File(File(context.filesDir, "photos").apply { mkdirs() }, "${System.currentTimeMillis()}.jpg")
+        controller.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), Dispatchers.IO.asExecutor(), object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                app.store.addPhoto(file.path)
+                PriceService.start(app)
+                taking = false
+            }
+            override fun onError(e: ImageCaptureException) {
+                Log.e("MagicFinder", "no photo", e)
+                file.delete()
+                taking = false
+                failed = true
+            }
+        })
+    }
     val view by session.view.collectAsStateWithLifecycle()
-    ScannerLayout(view, books, benchmark, light, { light = !light; controller.enableTorch(light) }, onClose) {
+    val shots = Shots(photos.count { it.state == Photo.State.WAITING }, photos.count { it.state == Photo.State.UNSORTED && it.takenAt >= since }, taking, failed)
+    // Newest first: what the photos of this visit gave
+    val shown = if (live) view else ScanView(found = books.filter { it.scannedAt >= since }.map { it.id })
+    ScannerLayout(shown, books, benchmark, live, { live = it; app.live = it }, shots, ::take, light, { light = !light; controller.enableTorch(light) }, onClose) {
         AndroidView({ PreviewView(it).apply { scaleType = PreviewView.ScaleType.FILL_CENTER; this.controller = controller } }, Modifier.fillMaxSize())
     }
 }
 
-private fun ImageProxy.upright(): Bitmap {
-    val picture = toBitmap()
-    val turn = imageInfo.rotationDegrees
-    if (turn == 0) return picture
-    return Bitmap.createBitmap(picture, 0, 0, picture.width, picture.height, Matrix().apply { postRotate(turn.toFloat()) }, true)
-}
+/** Photos still to be read, those nothing was found on, and the shutter. */
+data class Shots(val waiting: Int = 0, val unsorted: Int = 0, val taking: Boolean = false, val failed: Boolean = false)
 
 @Composable
-fun ScannerLayout(view: ScanView, books: List<Book>, benchmark: Int, light: Boolean, onLight: () -> Unit, onClose: () -> Unit, camera: @Composable () -> Unit) {
+fun ScannerLayout(
+    view: ScanView, books: List<Book>, benchmark: Int, live: Boolean, onLive: (Boolean) -> Unit, shots: Shots, onShot: () -> Unit, light: Boolean, onLight: () -> Unit, onClose: () -> Unit, camera: @Composable () -> Unit,
+) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         camera()
         Canvas(Modifier.fillMaxSize()) {
@@ -151,15 +189,25 @@ fun ScannerLayout(view: ScanView, books: List<Book>, benchmark: Int, light: Bool
         }
         Row(Modifier.fillMaxWidth().safeDrawingPadding().padding(12.dp), Arrangement.SpaceBetween) {
             FilledTonalButton(onClose) { Text("Done") }
-            FilledTonalButton(onLight) { Text(if (light) "Light off" else "Light on") }
+            Surface(shape = RoundedCornerShape(24.dp)) {
+                Row(Modifier.padding(horizontal = 8.dp), Arrangement.spacedBy(8.dp)) {
+                    FilterChip(!live, { onLive(false) }, { Text("Photos") })
+                    FilterChip(live, { onLive(true) }, { Text("Live") })
+                }
+            }
+            FilledTonalButton(onLight, colors = if (light) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(), modifier = Modifier.semantics { stateDescription = if (light) "On" else "Off" }) { Text("Light") }
         }
         Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)) {
             Column(Modifier.navigationBarsPadding().padding(16.dp), Arrangement.spacedBy(8.dp)) {
                 val found = view.found.mapNotNull { id -> books.firstOrNull { it.id == id } }
                 Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, Arrangement.spacedBy(8.dp)) {
-                    for (b in found.take(3)) FoundRow(b, benchmark)
+                    for (b in found.take(3)) FoundRow(b, benchmark, b.id in view.again)
                 }
-                val status = when {
+                val status = if (!live) listOfNotNull(
+                    if (shots.failed) "The photo was not taken. Try again." else null,
+                    if (shots.waiting > 0) "Reading ${shots.waiting} ${if (shots.waiting == 1) "photo" else "photos"}. You can take more" else null,
+                    if (shots.unsorted > 0) "${shots.unsorted} not recognised, saved under Unsorted" else null,
+                ).joinToString("\n").ifEmpty { "Photograph covers, shelves or barcodes. They are read while you go on" } else when {
                     view.offline -> "No answer from the book catalogues. Check your connection."
                     view.message != null -> view.message
                     view.searching -> "Looking up the text"
@@ -170,15 +218,19 @@ fun ScannerLayout(view: ScanView, books: List<Book>, benchmark: Int, light: Bool
                     if (found.size > 3) "$status\n${found.size} books found this time" else status, style = MaterialTheme.typography.bodyMedium,
                     color = if (view.offline) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (view.speed.isNotEmpty()) Text(view.speed, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!live) Button(onShot, Modifier.fillMaxWidth().heightIn(min = 64.dp), enabled = !shots.taking) {
+                    Text(if (shots.taking) "Hold still" else "Take photo", style = MaterialTheme.typography.titleMedium)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FoundRow(book: Book, benchmark: Int) = Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+private fun FoundRow(book: Book, benchmark: Int, again: Boolean) = Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
     Column(Modifier.weight(1f)) {
-        Text((if (book.sure) "Found: " else "Maybe: ") + book.title, fontWeight = FontWeight.Bold, maxLines = 2)
+        Text((if (again) "Scanned before: " else if (book.sure) "${book.kind.label}: " else "Maybe: ") + book.title, fontWeight = FontWeight.Bold, maxLines = 2)
         book.authorName?.let { Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 1) }
     }
     val over = book.section(benchmark) == Section.OVER

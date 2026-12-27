@@ -142,7 +142,7 @@ function card(b){
   const q=encodeURIComponent(b.title+(b.author?' '+name(b.author):'')),t=encodeURIComponent(b.title),l=el('div','links');
   l.append(link('Bogbasen',`https://bogbasen.dk/search?metode=salg&titel=${t}&forfatter=&isbn=&kategori=&forhandler=&soeg=true`),
     link('DBA',`https://www.dba.dk/recommerce/forsale/search?q=${q}`),link('eBay',`https://www.ebay.de/sch/i.html?_nkw=${q}`),
-    link('Google',`https://www.google.com/search?q=${q}+brugt+bog`));
+    link('Google',`https://www.google.com/search?q=${q}`));
   d.append(l);return d;
 }
 </script>

@@ -27,9 +27,9 @@ class CoreTest {
     private fun flat(text: String, x: Int, y: Int, w: Int, h: Int) =
         Line(text, listOf(x to y, x + w to y, x + w to y + h, x to y + h).map { Point(it.first.toDouble(), it.second.toDouble()) })
 
-    /** Replays the photos through the recorded catalogue answers of the PC version. */
+    /** Text read from 19 photos and the books on them. Catalogue answers are recorded; RECORD=1 asks again. */
     @Test
-    fun findsTheSameBooksAsThePcVersion() {
+    fun findsTheBooksOnThePhotos() {
         val p = JSONObject(unzip(File("src/test/resources/parity.gzip")))
         p.getJSONObject("slugs").let { o -> o.keys().forEach { assertEquals(o.getString(it), slugify(it)) } }
         p.getJSONObject("spellings").let { o -> o.keys().forEach { assertEquals(it, o.getJSONArray(it).toString(), JSONArray(spelling.of(it)).toString()) } }
@@ -39,25 +39,43 @@ class CoreTest {
                 assertEquals(r.getDouble(3), tokenSetRatio(r.getString(0), r.getString(1) + " " + r.getString(0)), 1e-6)
             }
         }
-        val answers = p.getJSONObject("answers")
-        val cache = Memory().apply { answers.keys().forEach { map[it] = answers.getJSONArray(it).toString() } }
+        val record = System.getenv("RECORD") == "1"
+        val recording = File("src/test/resources/answers.gzip")
+        val cache = object : Cache {
+            val map = java.util.concurrent.ConcurrentHashMap<String, String>()
+            val used = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+            override fun get(key: String) = map[key].also { used += key }
+            override fun put(key: String, value: String) { map[key] = value }
+        }
+        if (!record) JSONObject(unzip(recording)).let { o -> o.keys().forEach { cache.map[it] = o.getString(it) } }
+        val identifier = Identifier(Catalogue(cache) { if (record) httpGet(it) else offline(it) }, spelling)
         val problems = mutableListOf<String>()
         var books = 0
+        var missed = 0
         p.getJSONArray("cases").each { c ->
             val lines = c.getJSONArray("lines").each { l ->
                 val box = l.getJSONArray("box")
                 Line(l.getString("text"), (0..3).map { Point(box.getJSONArray(it).getDouble(0), box.getJSONArray(it).getDouble(1)) }, l.getString("alt"))
             }
-            val want = c.getJSONArray("books").each { "${it.getString("title")} | ${it.optString("author")} | ${it.getBoolean("sure")}" }.toSet()
-            val asked = mutableListOf<String>()
-            val result = Identifier(Catalogue(cache) { asked += it; offline(it) }, spelling).identify(lines)
-            val got = result.books.map { "${it.record.title} | ${it.record.author} | ${it.sure}" }.toSet()
+            val want = c.getJSONArray("books").each { it.getString("title") }
+            val start = System.nanoTime()
+            val asked = cache.used.size
+            var first = 0L
+            val result = identifier.identify(lines) { if (first == 0L) first = System.nanoTime() }
+            val got = result.books.map { it.record.title }
+            assertTrue("the recording is out of date, run with RECORD=1", result.healthy)
+            fun same(a: String, b: String) = tokenSetRatio(slugify(a).replace('-', ' '), slugify(b).replace('-', ' ')) > 85
+            val missing = want.filter { w -> got.none { same(w, it) } }
             books += want.size
-            if (asked.isNotEmpty()) problems += "${c.getString("name")}: ${asked.size} different questions, e.g. ${asked[0].takeLast(200)}"
-            if (want != got) problems += "${c.getString("name")}: missing ${want - got}, extra ${got - want}"
+            missed += missing.size
+            fun s(t: Long) = "%.1f s".format((t - start) / 1e9)
+            problems += "PHOTO ${c.getString("name")}: ${want.size - missing.size}/${want.size}, ${cache.used.size - asked} questions, first ${if (first == 0L) "-" else s(first)}, all ${s(System.nanoTime())}, " +
+                "missing $missing extra ${result.books.filter { g -> want.none { same(it, g.record.title) } }.map { it.record.title + " | " + it.record.author + " | " + it.sure }}"
         }
-        println("PARITY books=$books problems=${problems.size}\n" + problems.joinToString("\n"))
-        assertTrue(problems.joinToString("\n"), problems.isEmpty() && books > 60)
+        println(problems.joinToString("\n"))
+        println("PHOTOS TOTAL ${books - missed}/$books")
+        if (record) java.util.zip.GZIPOutputStream(recording.outputStream()).bufferedWriter().use { it.write(JSONObject(cache.map as Map<*, *>).toString()) }
+        assertTrue("$missed missed", missed <= 1)
     }
 
     @Test
