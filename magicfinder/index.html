@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MagicFinder</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1c2320;--soft:#5d6863;--line:#d9ded9;--take:#0b7a4b;--maybe:#a45f00;--grey:#7b8580;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#141816;--card:#1e2421;--ink:#e9eeeb;--soft:#a3afa9;--line:#343c38;--take:#4cc58c;--maybe:#eba94a;--grey:#87928c;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:16px}
+header{display:flex;flex-wrap:wrap;gap:8px 24px;align-items:center;margin-bottom:12px}
+h1{font-size:1.3rem;margin:0}
+label.limit{display:flex;gap:8px;align-items:center}
+input[type=number]{width:84px;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+#status{color:var(--soft);font-size:.9rem}
+#drop{display:block;border:2px dashed var(--grey);border-radius:10px;padding:26px 16px;text-align:center;cursor:pointer;background:var(--card)}
+#drop.over,#drop:focus-within{border-color:var(--take)}
+#drop input{position:absolute;opacity:0;width:1px;height:1px}
+#drop small{display:block;color:var(--soft)}
+.scan{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-top:16px;padding:14px}
+.scan h2{font-size:1rem;margin:0;overflow-wrap:anywhere}
+.scan .sum{margin:2px 0 12px;color:var(--soft)}
+.sum b{color:var(--take)}
+.cols{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:800px){.cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.photo{position:relative;align-self:start}
+.photo img{width:100%;display:block;border-radius:6px}
+.photo svg{position:absolute;inset:0;width:100%;height:100%}
+polygon{fill:transparent;stroke:var(--grey);stroke-width:2;vector-effect:non-scaling-stroke}
+polygon.take{stroke:#19c37d;stroke-width:4}polygon.maybe{stroke:#ffb02e;stroke-width:4}
+polygon.on{fill:#ffffff55}
+.book{border-top:1px solid var(--line);padding:10px 0}
+.book:first-child{border-top:0;padding-top:0}
+.top{display:flex;gap:10px;justify-content:space-between;align-items:baseline}
+.top strong{overflow-wrap:anywhere}
+.price{white-space:nowrap;font-weight:600;font-variant-numeric:tabular-nums}
+.tag{font-size:.8rem;font-weight:700}
+.take .tag,.take .price{color:var(--take)}.maybe .tag,.maybe .price{color:var(--maybe)}
+.why{color:var(--soft);font-size:.9rem;overflow-wrap:anywhere}
+.links{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:.9rem}
+.links a{color:inherit;padding:4px 0}
+details{border-top:1px solid var(--line);padding-top:8px}
+summary{cursor:pointer;padding:4px 0}
+.err{color:#c0392b}
+</style>
+<main>
+<header>
+  <h1>MagicFinder</h1>
+  <label class="limit">Alert from <input id="limit" type="number" min="0" step="10" value="100"> kr asking price</label>
+  <span id="status" role="status"></span>
+</header>
+<label id="drop"><input id="file" type="file" accept="image/*" multiple>
+  Drop book photos here, or click to choose
+  <small>Shelves, piles, covers or barcodes. You can also paste an image.</small></label>
+<div id="scans"></div>
+</main>
+<script>
+const $=s=>document.querySelector(s), limit=$('#limit'), active=new Map();
+limit.value=localStorage.limit||100;
+limit.oninput=()=>{localStorage.limit=limit.value;active.forEach(s=>poll(s,true))};
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const link=(text,url)=>{const a=el('a','',text);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a};
+const TAG={take:'TAKE',maybe:'MAYBE',low:'Below limit',waiting:'Checking price',noprice:'No price found on Bogbasen',unknown:'Could not identify'};
+
+async function status(){
+  try{const s=await(await fetch('/api/status')).json();
+    $('#status').textContent=s.state==='ready'?`${s.count.toLocaleString('en')} Bogbasen listings${s.detail?` (${s.detail})`:''}`
+      :s.state==='failed'?`Book list failed: ${s.detail}`:`Getting the book list, about 2 minutes the first time: ${s.detail}`;
+    if(s.state!=='failed')setTimeout(status,s.state==='ready'?60000:2000);
+  }catch{$('#status').textContent='Server is not running';setTimeout(status,5000)}
+}
+status();
+
+async function send(files){
+  for(const f of files){
+    const box=el('section','scan');box.append(el('h2','',f.name||'Pasted image'));
+    const sum=el('p','sum','Uploading');box.append(sum);$('#scans').prepend(box);
+    const body=new FormData();body.append('photo',f);
+    try{const r=await fetch('/api/scans',{method:'POST',body}),j=await r.json();
+      if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:'Upload failed');
+      const s={id:j.id,box,sum};active.set(j.id,s);poll(s);
+    }catch(e){sum.className='sum err';sum.textContent=e.message}
+  }
+}
+$('#file').onchange=e=>{send([...e.target.files]);e.target.value=''};
+const drop=$('#drop');
+addEventListener('dragover',e=>{e.preventDefault();drop.classList.add('over')});
+addEventListener('dragleave',()=>drop.classList.remove('over'));
+addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('over');send([...e.dataTransfer.files].filter(f=>f.type.startsWith('image/')))});
+addEventListener('paste',e=>{const f=[...e.clipboardData.files].filter(f=>f.type.startsWith('image/'));if(f.length)send(f)});
+
+async function poll(s,once){
+  let v;
+  try{const r=await fetch(`/api/scans/${s.id}?limit=${Math.max(0,parseInt(limit.value)||0)}`);
+    if(r.status===404){s.sum.textContent='This scan is no longer on the server. Add the photo again.';active.delete(s.id);return}
+    if(!r.ok)throw 0;v=await r.json();
+  }catch{if(!once)setTimeout(()=>poll(s),4000);return}
+  const key=JSON.stringify(v);
+  if(key!==s.key){s.key=key;draw(s,v)}
+  if(!once&&v.state!=='done'&&v.state!=='failed')setTimeout(()=>poll(s),1500);
+}
+
+function draw(s,v){
+  if(v.state==='failed'){s.sum.className='sum err';s.sum.textContent=v.error;return}
+  if(v.state==='reading'){s.sum.textContent='Reading the photo';return}
+  const n=k=>v.books.filter(b=>b.kind===k).length;
+  s.sum.replaceChildren(el('b','',`${n('take')} to take`),`, ${n('maybe')} maybe. ${v.books.length-n('unknown')} books identified, ${n('unknown')} pieces of text not identified.`
+    +(v.pending?` Checking ${v.pending} more listings, up to ${Math.ceil(v.pending*10/60)} min.`:'')
+    +(v.incomplete?' A book catalogue did not answer, so some books may be missing. Add the photo again to retry.':''));
+  if(!s.cols){
+    s.cols=el('div','cols');s.photo=el('div','photo');s.list=el('div');s.cols.append(s.photo,s.list);s.box.append(s.cols);
+    const img=el('img');img.alt='Your photo with recognised text outlined';img.src=`/api/scans/${s.id}/image`;
+    s.svg=document.createElementNS('http://www.w3.org/2000/svg','svg');s.svg.setAttribute('viewBox',`0 0 ${v.width} ${v.height}`);
+    s.photo.append(img,s.svg);
+  }
+  s.svg.replaceChildren();
+  const order=['take','maybe','low','noprice','waiting','unknown'];
+  const books=[...v.books].sort((a,b)=>order.indexOf(a.kind)-order.indexOf(b.kind)||(b.price||0)-(a.price||0));
+  const open=s.more?s.more.open:false, shown=[],rest=el('details');rest.open=open;s.more=rest;
+  for(const b of books){
+    const polys=b.boxes.map(p=>{const g=document.createElementNS('http://www.w3.org/2000/svg','polygon');
+      g.setAttribute('points',p.map(q=>q.join(',')).join(' '));g.setAttribute('class',b.kind);s.svg.append(g);return g});
+    const d=card(b);
+    d.onmouseenter=()=>polys.forEach(p=>p.classList.add('on'));d.onmouseleave=()=>polys.forEach(p=>p.classList.remove('on'));
+    b.kind!=='unknown'||b.isbn?shown.push(d):rest.append(d);
+  }
+  if(rest.childElementCount)rest.prepend(el('summary','',`Text I could not identify (${rest.childElementCount})`));
+  s.list.replaceChildren(...(shown.length?shown:[el('p','why','No books identified in this photo.')]),...(rest.childElementCount?[rest]:[]));
+}
+
+const name=a=>a.split(', ').reverse().join(' ');
+function card(b){
+  const d=el('div','book '+b.kind),top=el('div','top');
+  top.append(el('strong','',b.title+(b.author?`, ${name(b.author)}`:'')));if(b.price)top.append(el('span','price',`${b.price} kr`));
+  d.append(top,el('div','tag',TAG[b.kind]));
+  if(b.kind==='unknown'&&b.isbn)d.append(el('div','why','The ISBN was read, but neither catalogue knows it. Try the links.'));
+  if(b.kind!=='unknown'&&!b.sure)d.append(el('div','why','Identified from the title alone. Check that the author is right.'));
+  if(b.failed)d.append(el('div','why',`${b.failed} listing(s) could not be opened.`));
+  for(const p of b.pages){const w=el('div','why');
+    w.append(link(p.price?`${p.price} kr`:'No price',p.url),` ${p.title||''}${p.author?', '+p.author:''}${p.year?' ('+p.year+')':''}`);d.append(w)}
+  const q=encodeURIComponent(b.title+(b.author?' '+name(b.author):'')),t=encodeURIComponent(b.title),l=el('div','links');
+  l.append(link('Bogbasen',`https://bogbasen.dk/search?metode=salg&titel=${t}&forfatter=&isbn=&kategori=&forhandler=&soeg=true`),
+    link('DBA',`https://www.dba.dk/recommerce/forsale/search?q=${q}`),link('eBay',`https://www.ebay.de/sch/i.html?_nkw=${q}`),
+    link('Google',`https://www.google.com/search?q=${q}+brugt+bog`));
+  d.append(l);return d;
+}
+</script>
+</html>

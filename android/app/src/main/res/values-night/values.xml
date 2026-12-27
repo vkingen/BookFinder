@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.MagicFinder" parent="android:Theme.Material.NoActionBar" />
+</resources>

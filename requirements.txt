@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+python-multipart
+rapidocr>=3.10
+onnxruntime
+rapidfuzz
+zxing-cpp
+pillow
+numpy
+httpx
+pytest
+wordfreq

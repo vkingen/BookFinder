@@ -1,0 +1,4 @@
+<resources>
+    <color name="launcher">#0B6E44</color>
+    <style name="Theme.MagicFinder" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
